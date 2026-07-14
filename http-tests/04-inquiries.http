@@ -1,0 +1,389 @@
+### ============================================================
+### 04 - INQUIRIES (CRM: create/update/delete, status, follow-ups, IDOR)
+### ============================================================
+# All paths confirmed against your controller list.
+#
+# Before running: Ctrl+Shift+P -> "Rest Client: Switch Environment" -> dev
+# ============================================================
+
+### --- SETUP ---
+# @name loginAgent1
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "{{agentEmail}}", "password": "{{agentPassword}}" }
+
+###
+
+# @name loginAgent2
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "{{agentEmail2}}", "password": "{{agentPassword2}}" }
+
+###
+
+
+### ============================================================
+### PART A: create + read
+### ============================================================
+
+### 1. Agent1 creates a new customer inquiry
+# @name createInquiry
+POST {{baseUrl}}/api/v1/inquiries
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "customerName": "Sophea Ly",
+  "customerPhone": "012345678",
+  "customerEmail": "sophea.ly@example.com",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "provinceId": 1,
+  "preferredDistrict": "Chamkarmon",
+  "minBudget": 400.00,
+  "maxBudget": 900.00,
+  "minSize": 60.00,
+  "minBedrooms": 2,
+  "notes": "Prefers riverside area, needs parking."
+}
+
+###
+
+# EXPECTED: 201 Created, InquiryResponse. matchCount/followUpCount should
+# be 0 -- this inquiry was JUST created, nothing has matched or been
+# followed up on yet. If matchCount is nonzero immediately, that would
+# suggest matching runs synchronously on creation (plausible, given your
+# project notes say "no async matching -- synchronous is fine under 1k
+# agents") -- worth noting either way, not necessarily wrong.
+
+
+### 2. Agent1 lists their own inquiries
+GET {{baseUrl}}/api/v1/inquiries
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, PageResponse<InquiryResponse> containing the inquiry
+# from request 1. Should NOT include any inquiries belonging to other
+# agents -- this list is implicitly scoped to "MY customers," similar to
+# how /agents/me is implicitly scoped to "my own profile."
+
+
+### 3. Agent1 views the inquiry's full detail
+GET {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, same data as the create response.
+
+
+### ============================================================
+### PART B: update
+### ============================================================
+
+### 4. Agent1 updates the inquiry (customer raised their budget)
+# @name updateInquiry
+PUT {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "customerName": "Sophea Ly",
+  "customerPhone": "012345678",
+  "customerEmail": "sophea.ly@example.com",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "provinceId": 1,
+  "preferredDistrict": "Chamkarmon",
+  "minBudget": 500.00,
+  "maxBudget": 1100.00,
+  "minSize": 60.00,
+  "minBedrooms": 2,
+  "notes": "Prefers riverside area, needs parking. Budget increased after promotion."
+}
+
+###
+
+# EXPECTED: 200 OK, maxBudget now 1100.00.
+
+
+### 5. Agent1 changes the inquiry's status. InquiryStatus's exact enum
+### constants aren't in what you shared -- guessing "CONTACTED" as a
+### plausible CRM stage. If this 400s with an enum error, that error
+### message will literally hand us the valid options.
+# @name updateInquiryStatus
+PATCH {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}/status
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "status": "CONTACTED"
+}
+
+###
+
+
+### ============================================================
+### PART C: follow-ups (nested sub-resource)
+### ============================================================
+
+### 6. Agent1 logs a follow-up
+# @name createFollowUp
+POST {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}/followups
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "notes": "Called customer, still interested, wants to view 2 properties this weekend.",
+  "nextFollowUpDate": "2026-07-19"
+}
+
+###
+
+# EXPECTED: 201 Created, FollowUpResponse. contactDate should default to
+# TODAY since we omitted it -- the FollowUpRequest javadoc literally says
+# "Null = today (set by service)", so this is confirming that documented
+# default actually happens, not just assuming it.
+
+
+### 7. Confirm the inquiry's followUpCount incremented
+GET {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: followUpCount == 1 now. This is the kind of derived/counted
+# field that's easy to get wrong (off-by-one, stale cache, double-count)
+# -- worth explicitly checking rather than assuming it just works because
+# the create call above succeeded.
+
+
+### 8. List all follow-ups
+GET {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}/followups
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+
+### ============================================================
+### PART D: IDOR protection -- agent2 tries to touch agent1's inquiry
+### ============================================================
+
+### 9. Agent2 tries to view agent1's inquiry
+GET {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}
+Authorization: Bearer {{loginAgent2.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 404, same reasoning as properties -- findByIdAndAgentId()
+# scoped to agent2 finds nothing, so it looks identical to a nonexistent ID.
+
+
+### 10. Agent2 tries to update agent1's inquiry
+PUT {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}
+Authorization: Bearer {{loginAgent2.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "customerName": "Hijacked Customer",
+  "customerPhone": "012345678",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "provinceId": 1
+}
+
+###
+
+# EXPECTED: 404.
+
+
+### 11. Agent2 tries to add a follow-up to agent1's inquiry
+POST {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}/followups
+Authorization: Bearer {{loginAgent2.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "notes": "Agent2 should not be able to write this."
+}
+
+###
+
+# EXPECTED: 404. This is the one worth paying closest attention to --
+# it's easy to correctly IDOR-protect the inquiry's own GET/PUT/DELETE
+# and forget to apply the SAME check to a nested sub-resource's create.
+# If this succeeds, agent2 could pollute agent1's customer's CRM history.
+
+
+### 12. Agent2 tries to delete agent1's inquiry
+DELETE {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}
+Authorization: Bearer {{loginAgent2.response.body.data.token}}
+
+###
+
+# EXPECTED: 404.
+
+
+### ============================================================
+### PART E: validation -- correct rejections, with EXACT messages
+### ============================================================
+
+### 13. Missing required fields (customerName, customerPhone)
+POST {{baseUrl}}/api/v1/inquiries
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "provinceId": 1
+}
+
+###
+
+# EXPECTED: 400, errors map should contain:
+#   "customerName": "Customer name is required"
+#   "customerPhone": "Customer phone is required"
+
+
+### 14. Invalid Cambodian phone format (regex mismatch)
+POST {{baseUrl}}/api/v1/inquiries
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "customerName": "Test Customer",
+  "customerPhone": "123",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "provinceId": 1
+}
+
+###
+
+# EXPECTED: 400, "customerPhone": "Customer phone must be a valid
+# Cambodian mobile number" -- the regex requires starting with +855 or 0,
+# followed by 7-12 digits/spaces/dashes. "123" fails both the prefix and
+# the length.
+
+
+### 15. Invalid email format
+POST {{baseUrl}}/api/v1/inquiries
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "customerName": "Test Customer",
+  "customerPhone": "012345678",
+  "customerEmail": "not-an-email",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "provinceId": 1
+}
+
+###
+
+# EXPECTED: 400, "customerEmail": "Customer email must be a valid email
+# address"
+
+
+### 16. THE INTERESTING ONE: minBudget > maxBudget
+# Notice NEITHER field individually violates its own annotation --
+# @DecimalMin(0) on each just checks against zero, not against each
+# other. Your project notes specifically call out "cross-field budget
+# validation" as something InquiryServiceImpl does -- meaning this check
+# can ONLY be enforced in the service layer (or a class-level Bean
+# Validation constraint), not by annotating a single field in isolation.
+# This request exists specifically to prove that service-layer check
+# actually runs.
+POST {{baseUrl}}/api/v1/inquiries
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "customerName": "Test Customer",
+  "customerPhone": "012345678",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "provinceId": 1,
+  "minBudget": 1000.00,
+  "maxBudget": 500.00
+}
+
+###
+
+# EXPECTED: 400 with a clear message like "Minimum budget cannot exceed
+# maximum budget" (or similar -- exact wording depends on your
+# InquiryServiceImpl). IF THIS SUCCEEDS (201), that's a real, meaningful
+# bug: an inquiry with an inverted budget range would break your
+# MatchCalculator's 20%-weighted budget scoring in ways that are hard to
+# reason about (what does "within budget" even mean when min > max?).
+
+
+### 17. minBedrooms out of realistic range
+POST {{baseUrl}}/api/v1/inquiries
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "customerName": "Test Customer",
+  "customerPhone": "012345678",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "provinceId": 1,
+  "minBedrooms": 500
+}
+
+###
+
+# EXPECTED: 400, "minBedrooms": "Minimum bedrooms value is unrealistic"
+# (the @Max(50) constraint).
+
+
+### 18. Unauthenticated create attempt
+POST {{baseUrl}}/api/v1/inquiries
+Content-Type: application/json
+
+{
+  "customerName": "Test Customer",
+  "customerPhone": "012345678",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "provinceId": 1
+}
+
+###
+
+# EXPECTED: 401.
+
+
+### ============================================================
+### PART F: soft delete
+### ============================================================
+
+### 19. Agent1 deletes their own inquiry
+DELETE {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+
+###
+
+# EXPECTED: 200 or 204.
+
+
+### 20. Confirm it's gone (soft-deleted -- @SQLRestriction hides it)
+GET {{baseUrl}}/api/v1/inquiries/{{createInquiry.response.body.data.id}}
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 404, even for agent1, the actual owner -- soft delete means
+# gone from the app's perspective entirely, not just gone from OTHER
+# people's view.

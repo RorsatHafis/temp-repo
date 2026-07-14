@@ -1,0 +1,5 @@
+ALTER TABLE properties
+    ADD COLUMN IF NOT EXISTS village VARCHAR(100),
+    ADD COLUMN IF NOT EXISTS google_map_url VARCHAR(500),
+    ADD COLUMN IF NOT EXISTS parking_spaces INTEGER,
+    ADD COLUMN IF NOT EXISTS commission_rate NUMERIC(5,2);

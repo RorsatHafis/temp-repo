@@ -1,0 +1,268 @@
+### ============================================================
+### 05 - MATCHES, NOTIFICATIONS, REPORTS
+### ============================================================
+# Paths for matches/notifications/reports are all CONFIRMED directly from
+# your controller list (no guessing needed here, unlike 04-inquiries.http).
+#
+# This file assumes you have at least one property (03-properties.http)
+# and one inquiry (04-inquiries.http) currently active -- NOT soft-deleted
+# -- so the match calculator has something to score against. If you ran
+# the delete steps at the end of those files, re-create fresh ones first,
+# or matches will legitimately come back empty (which is correct
+# behavior, just not useful for testing the matching logic itself).
+#
+# Before running: Ctrl+Shift+P -> "Rest Client: Switch Environment" -> dev
+# ============================================================
+
+### --- SETUP ---
+# @name loginAgent1
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "{{agentEmail}}", "password": "{{agentPassword}}" }
+
+###
+
+# @name loginAgent2
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "{{agentEmail2}}", "password": "{{agentPassword2}}" }
+
+###
+
+# @name loginAdmin
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "{{adminEmail}}", "password": "{{adminPassword}}" }
+
+###
+
+# @name loginBranchManager
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "{{branchManagerEmail}}", "password": "{{branchManagerPassword}}" }
+
+###
+
+
+### ============================================================
+### PART A: matches
+### ============================================================
+# Reminder of the scoring model from your project notes: type 40% +
+# province 30% + budget 20% + size 10%, with listingType as a HARD
+# filter (a RENT inquiry scores 0 against a SALE property, full stop,
+# regardless of how well everything else lines up). Only matches scoring
+# >= 30 get saved at all -- so a technically-possible-but-poor match
+# (e.g. right type, wrong province, budget way off) may correctly never
+# show up here. That's a design choice worth remembering when a match
+# you expected doesn't appear: check whether it would even clear 30
+# points before assuming something's broken.
+
+### 1. Agent1 views matches for their inquiry
+# Replace <inquiryId> with a real, non-deleted inquiry ID you own.
+GET {{baseUrl}}/api/v1/inquiries/<inquiryId>/matches
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, a list of MatchResponse, each with matchScore >= 30
+# and a nested PropertySummaryResponse. Manually sanity-check ONE match's
+# score against the weighting yourself -- e.g. if the property is the
+# exact right type+province+budget+size, score should be close to 100;
+# if only type matches, should be roughly around 40.
+
+
+### 2. Agent2 (not the inquiry's owner) tries the same
+GET {{baseUrl}}/api/v1/inquiries/<inquiryId>/matches
+Authorization: Bearer {{loginAgent2.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 404 -- same IDOR pattern as everywhere else. Match visibility
+# is scoped through the inquiry's ownership, so this should fail exactly
+# like trying to view the inquiry itself would.
+
+
+### 3. Agent1 views matches for their property (the reverse direction --
+### "which customer inquiries match THIS listing")
+# Replace <propertyId> with a real, non-deleted property ID you own.
+GET {{baseUrl}}/api/v1/properties/<propertyId>/matches
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK. Worth noticing: this is the SAME underlying match
+# data as request 1, just queried from the property's side instead of
+# the inquiry's side. If a match shows up in one direction but not the
+# other, that's a real bug -- the relationship should be symmetric.
+
+
+### 4. Agent2 tries the same on agent1's property
+GET {{baseUrl}}/api/v1/properties/<propertyId>/matches
+Authorization: Bearer {{loginAgent2.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 404.
+
+
+### ============================================================
+### PART B: notifications
+### ============================================================
+# Your project notes say status changes "notify agent" -- so agent1
+# should have at least one notification from being approved back in
+# 02-agents.http (PENDING -> ACTIVE).
+
+### 5. Agent1 views their notifications
+# @name getNotifications
+GET {{baseUrl}}/api/v1/notifications
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, at least one NotificationResponse with
+# notificationType/referenceType matching the agent-approval event,
+# isRead: false (nothing's been read yet).
+
+
+### 5b. Check the unread count matches what request 5 actually shows
+GET {{baseUrl}}/api/v1/notifications/unread-count
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, a count matching how many isRead:false entries you
+# just saw in request 5. This is a classic place for an off-by-one or
+# stale-count bug to hide -- e.g. if this is backed by a cached/denormalized
+# counter instead of a live COUNT query, it can silently drift from
+# reality over time. Worth trusting the live list (request 5) as the
+# source of truth and treating this endpoint as something that should
+# always agree with it.
+
+
+### 6a. Mark ONE specific notification as read
+# Replace <notificationId> with a real id from request 5's response.
+PATCH {{baseUrl}}/api/v1/notifications/<notificationId>/read
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+
+###
+
+# EXPECTED: 200 OK. Re-run request 5b afterward -- unread-count should
+# have dropped by exactly 1, not reset to 0 (that would mean this
+# endpoint is accidentally doing what read-all should do instead).
+
+
+### 6b. Mark ALL remaining notifications as read
+PATCH {{baseUrl}}/api/v1/notifications/read-all
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+
+###
+
+# EXPECTED: 200 OK. Your project notes specifically call out this
+# endpoint as a bulk UPDATE with @Modifying(clearAutomatically = true) --
+# worth understanding WHY that annotation matters: JPA's persistence
+# context (first-level cache) doesn't automatically know about rows
+# changed by a bulk UPDATE query, since bulk updates bypass loading
+# entities into memory entirely. clearAutomatically = true forces
+# Hibernate to drop its cached entity state after the update, so the
+# NEXT read (request 7 below) goes back to the database for fresh data
+# instead of accidentally serving stale in-memory isRead: false values
+# from earlier in the same transaction/session.
+
+
+### 7. Confirm they're all read now
+GET {{baseUrl}}/api/v1/notifications
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: every notification now has isRead: true. If any still show
+# false, that's exactly the stale-cache scenario the comment above
+# describes -- worth checking clearAutomatically is actually set.
+
+
+### 8. Unauthenticated notifications request
+GET {{baseUrl}}/api/v1/notifications
+Accept: application/json
+
+###
+
+# EXPECTED: 401.
+
+
+### ============================================================
+### PART C: reports
+### ============================================================
+
+### 9. Agent1 views their own dashboard
+GET {{baseUrl}}/api/v1/reports/dashboard
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, AgentDashboardResponse -- totalListings etc. should
+# reflect ONLY agent1's own data, not platform-wide. Cross-check
+# totalListings/totalInquiries against what you've actually created for
+# agent1 across the earlier files (accounting for any soft-deletes).
+
+
+### 10. Admin views the platform-wide management report
+GET {{baseUrl}}/api/v1/reports/management
+Authorization: Bearer {{loginAdmin.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, ManagementReportResponse. Your project notes say
+# ReportServiceImpl uses countByStatus() DB queries specifically to AVOID
+# loading every entity into memory just to count them -- a real
+# performance practice worth internalizing: `findAll().size()` and
+# `COUNT(*) ... WHERE status = ?` produce the same NUMBER, but the first
+# one drags every row (and every related entity, if not careful with
+# fetch types) across the network into your JVM's heap just to throw it
+# away immediately after counting it. At 1,000 agents this barely
+# matters; at 100,000 it's the difference between a 10ms query and
+# a multi-second one that also spikes memory.
+
+
+### 11. Branch manager ALSO views the management report (proves
+### hasAnyRole("ADMIN", "BRANCH_MANAGER") really accepts both)
+GET {{baseUrl}}/api/v1/reports/management
+Authorization: Bearer {{loginBranchManager.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK.
+
+
+### 12. Plain agent tries the management report -- should be rejected
+GET {{baseUrl}}/api/v1/reports/management
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 403. If this succeeds, any agent could see platform-wide
+# stats about every other agent's performance -- a real information
+# disclosure issue, not just a technicality.
+
+
+### 13. Unauthenticated dashboard request
+GET {{baseUrl}}/api/v1/reports/dashboard
+Accept: application/json
+
+###
+
+# EXPECTED: 401.

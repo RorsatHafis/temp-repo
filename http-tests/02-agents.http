@@ -1,0 +1,315 @@
+### ============================================================
+### 02 - AGENTS (self-service profile + admin approval workflow)
+### ============================================================
+# Re-doing logins at the top since named responses don't persist across
+# files. Requires 01-auth.http's ONE-TIME SETUP already completed:
+# agent1, agent2, admin, and branch manager all registered + promoted.
+#
+# Before running: Ctrl+Shift+P -> "Rest Client: Switch Environment" -> dev
+# ============================================================
+
+### --- SETUP: log in all four test identities ---
+
+# @name loginAgent1
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{agentEmail}}",
+  "password": "{{agentPassword}}"
+}
+
+###
+
+# @name loginAgent2
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{agentEmail2}}",
+  "password": "{{agentPassword2}}"
+}
+
+###
+
+# @name loginAdmin
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{adminEmail}}",
+  "password": "{{adminPassword}}"
+}
+
+###
+
+# @name loginBranchManager
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{branchManagerEmail}}",
+  "password": "{{branchManagerPassword}}"
+}
+
+###
+
+
+### ============================================================
+### PART A: self-service (any authenticated agent, their OWN record)
+### ============================================================
+
+### 1. Agent1 views their own profile
+# @name getMyProfile
+GET {{baseUrl}}/api/v1/agents/me
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, status should still be "PENDING" at this point
+# (we haven't approved agent1 yet -- that happens in Part B below).
+
+
+### 2. Agent1 updates their OWN profile (PUT = full replace, not partial)
+# @name updateMyProfile
+PUT {{baseUrl}}/api/v1/agents/me
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "fullName": "Sokha Chan",
+  "phone": "012345679",
+  "provinceId": 1,
+  "district": "Chamkarmon",
+  "bio": "5 years experience in residential property in Phnom Penh.",
+  "gender": "MALE",
+  "dateOfBirth": "1995-03-20"
+}
+
+###
+
+# EXPECTED: 200 OK, response reflects the new phone/bio/province.
+#
+# IF THIS 400s with a validation error mentioning an unrecognized field
+# or a missing required one, that's the DTO shape guess being wrong --
+# paste me AgentProfileUpdateRequest.java and I'll correct this request.
+# IF gender/provinceId cause an enum or FK error specifically, that also
+# tells us something concrete (wrong enum constant, or provinceId 1 not
+# matching your seeded provinces -- worth double checking against the
+# 25 provinces returned by 00-health-check.http).
+
+
+### 3. Confirm the update actually persisted (re-fetch, don't just trust
+### the PUT response -- the response could theoretically echo back what
+### you SENT rather than what was actually SAVED, so re-reading is the
+### real proof)
+GET {{baseUrl}}/api/v1/agents/me
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+
+### ============================================================
+### PART B: admin / branch manager operations on OTHER agents
+### ============================================================
+
+### 4. Admin views agent1's full record by ID
+# @name adminGetAgent1
+GET {{baseUrl}}/api/v1/agents/2
+Authorization: Bearer {{loginAdmin.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK. Compare this response shape to request 1's response --
+# if AgentController exposes anything here that /agents/me does NOT (e.g.
+# internal notes, full document list, audit fields), that's intentional:
+# admins legitimately need a wider view than an agent has of themselves.
+#
+# NOTE: agentId 2 assumes agent1 was the SECOND user created overall
+# (after the earlier "newagent@test.com" from Part 2 of 01-auth.http --
+# check the agentId in your loginAgent1 response above and adjust the
+# URL here if it differs).
+
+
+### 5. Admin approves agent1 (PENDING -> ACTIVE)
+# @name adminApproveAgent1
+PATCH {{baseUrl}}/api/v1/agents/2/status
+Authorization: Bearer {{loginAdmin.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "status": "ACTIVE"
+}
+
+###
+
+# EXPECTED: 200 OK, status now "ACTIVE".
+#
+# Your project notes say AgentServiceImpl "notifies agent" on status
+# updates -- meaning this call should also create a row in `notifications`
+# for agent1. We'll verify that from the notification-owning side in
+# 05-matches-and-notifications.http; for now just note the timestamp of
+# this request so we can cross-check it later.
+
+
+### 6. Re-fetch agent1's own profile to confirm the approval took effect
+### from the AGENT'S perspective, not just the admin's
+GET {{baseUrl}}/api/v1/agents/me
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: status now "ACTIVE", statusDisplay something like "Active".
+# Same JWT token as request 1 -- proving status changes take effect
+# immediately without needing to log in again. Makes sense: the token
+# only carries identity (userId/email/role), not status, so status is
+# always read fresh from the DB on every request. Worth noticing --
+# this is WHY your JWT can't be "revoked" early (per your project's
+# ⚠️ note), but a STATUS change like suspension takes effect instantly:
+# they're enforced at different layers.
+
+
+### 7. Branch manager approves agent2 -- proves hasAnyRole("ADMIN",
+### "BRANCH_MANAGER") really accepts BOTH roles, not just ADMIN
+# @name bmApproveAgent2
+PATCH {{baseUrl}}/api/v1/agents/3/status
+Authorization: Bearer {{loginBranchManager.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "status": "ACTIVE"
+}
+
+###
+
+# EXPECTED: 200 OK. (Adjust the ID in the URL if agent2's agentId
+# wasn't 3 -- check loginAgent2's response above.)
+
+
+### ============================================================
+### PART C: negative tests -- proving the role boundary REJECTS
+### the wrong role, not just accepts the right ones
+### ============================================================
+
+### 8. Plain agent (agent1) tries to hit an admin-only endpoint
+# @name agentTriesAdminGet
+GET {{baseUrl}}/api/v1/agents/3
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 403 Forbidden. If this returns 200 instead, that's a real
+# security bug -- it means ANY authenticated agent can view ANY other
+# agent's full admin-level record, not just their own via /agents/me.
+
+
+### 9. Plain agent (agent2) tries to approve another agent's status
+# @name agentTriesStatusChange
+PATCH {{baseUrl}}/api/v1/agents/2/status
+Authorization: Bearer {{loginAgent2.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "status": "ACTIVE"
+}
+
+###
+
+# EXPECTED: 403 Forbidden. If this succeeds, any agent could arbitrarily
+# activate/suspend any other agent -- a serious privilege escalation bug.
+
+
+### 10. No token at all
+GET {{baseUrl}}/api/v1/agents/me
+Accept: application/json
+
+###
+
+# EXPECTED: 401 Unauthorized (not 403 -- 401 means "who ARE you",
+# 403 means "I know who you are, and you're not allowed". Worth
+# distinguishing: request 8 and 9 above SHOULD be 403 since the token
+# is valid but the role is wrong; this one SHOULD be 401 since there's
+# no identity at all. If your app returns 403 for both cases, that's
+# not a security hole, just slightly imprecise status codes -- not
+# worth losing sleep over, but worth knowing the correct distinction.)
+
+
+### ============================================================
+### PART D: GET /agents (list) -- almost certainly admin-only, same
+### reasoning as GET /agents/{id}: exposing every agent's full record
+### to any authenticated user would be an information disclosure issue
+### ============================================================
+
+### 11. Admin lists all agents
+GET {{baseUrl}}/api/v1/agents
+Authorization: Bearer {{loginAdmin.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, a paged list including agent1, agent2, admin,
+# branch manager (or however your registration flow scopes "agent" --
+# worth checking whether admin/branch-manager accounts show up in this
+# list too, since they went through the same /auth/register path).
+
+
+### 12. Plain agent tries to list all agents
+GET {{baseUrl}}/api/v1/agents
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 403. If this succeeds, any agent can enumerate every other
+# agent's contact info and status platform-wide -- worth treating this
+# with the same seriousness as the /agents/{id} check above.
+
+
+### ============================================================
+### PART E: document upload
+### ============================================================
+# Same multipart pattern as property media uploads (see 03-properties.http
+# Part E for the syntax explanation). Swap ./test-document.pdf for a real
+# small file sitting next to this .http file.
+
+### 13. Agent1 uploads a verification document
+POST {{baseUrl}}/api/v1/agents/me/documents
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: multipart/form-data; boundary=----BoundaryJuwai
+
+------BoundaryJuwai
+Content-Disposition: form-data; name="file"; filename="test-document.pdf"
+Content-Type: application/pdf
+
+< ./test-document.pdf
+------BoundaryJuwai
+Content-Disposition: form-data; name="docType"
+
+ID_CARD
+------BoundaryJuwai--
+
+###
+
+# EXPECTED: 201 Created, AgentDocumentResponse (id, docType, docTypeDisplay,
+# fileUrl, uploadedAt). "docType" as a form field is a guess at how the
+# document TYPE gets communicated alongside the file -- if this 400s,
+# the error will tell us whether it expects a different field name, a
+# query param instead, or a separate request entirely. DocumentType enum
+# values are also a guess ("ID_CARD") -- share DocumentType.java if this
+# rejects the value.
+
+
+### 14. Confirm the document shows up on agent1's own profile
+GET {{baseUrl}}/api/v1/agents/me
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: the `documents` array (from AgentResponse) now contains the
+# uploaded document.

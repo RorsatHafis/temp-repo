@@ -1,0 +1,426 @@
+### ============================================================
+### 03 - PROPERTIES (public search, CRUD, owner endpoint, media, IDOR)
+### ============================================================
+# Re-doing logins at the top -- see 01-auth.http for why.
+# Requires agent1 and agent2 already approved (ACTIVE) from 02-agents.http.
+#
+# Before running: Ctrl+Shift+P -> "Rest Client: Switch Environment" -> dev
+# ============================================================
+
+### --- SETUP ---
+# @name loginAgent1
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "{{agentEmail}}", "password": "{{agentPassword}}" }
+
+###
+
+# @name loginAgent2
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "{{agentEmail2}}", "password": "{{agentPassword2}}" }
+
+###
+
+# @name loginAdmin
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "{{adminEmail}}", "password": "{{adminPassword}}" }
+
+###
+
+
+### ============================================================
+### PART A: create
+### ============================================================
+
+### 1. Agent1 creates a property, WITH owner contact details attached
+# @name createProperty
+POST {{baseUrl}}/api/v1/properties
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "title": "Modern 2BR Apartment near Riverside",
+  "description": "Bright, fully furnished apartment close to the riverside area. Ideal for expats.",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "price": 850.00,
+  "floorSize": 95.5,
+  "bedrooms": 2,
+  "bathrooms": 2,
+  "provinceId": 1,
+  "district": "Chamkarmon",
+  "owner": {
+    "ownerName": "Vanna Sok",
+    "phone": "017888999",
+    "email": "vanna.sok@example.com"
+  }
+}
+
+###
+
+# EXPECTED: 201 Created, PropertyDetailResponse. currency intentionally
+# omitted to test the "USD" Java-side default.
+
+
+### ============================================================
+### PART B: public search (no auth)
+### ============================================================
+
+### 2. Public: list/search properties with filters
+GET {{baseUrl}}/api/v1/properties?provinceId=1&propertyType=APARTMENT&listingType=RENT&minPrice=500&maxPrice=1200
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, PageResponse<PropertySummaryResponse> including the
+# property from request 1.
+
+
+### 2b. Same search, sorted by price ascending, small page size
+GET {{baseUrl}}/api/v1/properties?provinceId=1&sortBy=price&sortDirection=asc&page=0&size=5
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, "size": 5, ascending price order.
+
+
+### 3. Public: property detail page (no auth)
+GET {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK. PropertyDetailResponse has no owner field at all
+# (confirmed from the DTO) -- so this response structurally CANNOT leak
+# owner data regardless of who's asking. That's actually a stronger
+# privacy guarantee than a runtime permission check: there's no field to
+# accidentally forget to strip. The REAL owner-access boundary is tested
+# separately below, on the dedicated /owner endpoint.
+
+
+### ============================================================
+### PART C: the owner endpoint -- THIS is where privacy is enforced
+### ============================================================
+# GET /properties/{id}/owner is confirmed to exist. This is the correct
+# place to test architectural decision #2 (owner data physically walled
+# off) -- not the detail endpoint from Part B.
+
+### 4. Agent1 (the managing agent) views the owner's contact info
+GET {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}/owner
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, PropertyOwnerResponse with ownerName "Vanna Sok",
+# phone, email as submitted in request 1.
+
+
+### 5. Agent2 (NOT the managing agent) tries the same
+GET {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}/owner
+Authorization: Bearer {{loginAgent2.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 404 -- same IDOR pattern as everything else. This is the
+# actual proof of architectural decision #2: an agent who doesn't manage
+# this listing cannot pull the owner's phone number, full stop.
+
+
+### 6. No authentication at all
+GET {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}/owner
+Accept: application/json
+
+###
+
+# EXPECTED: 401. A random visitor to your public site should never even
+# get to the "wrong agent" case -- they're rejected before ownership is
+# even checked.
+
+
+### 7. [EXPLORATORY] Admin views the owner info
+GET {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}/owner
+Authorization: Bearer {{loginAdmin.response.body.data.token}}
+Accept: application/json
+
+###
+
+# Genuinely not sure whether this should be 200 or 404 -- depends on
+# whether the owner-lookup query is ONLY findByIdAndAgentId(id, callerAgentId)
+# (which would 404 admin too, since admin has no agentId / isn't the
+# managing agent) or whether there's an explicit "OR caller is admin"
+# branch. Worth deciding deliberately: does your admin/support team ever
+# need to see owner contact info platform-wide? If yes and this 404s,
+# that's a real gap to close; if owner data should stay strictly
+# per-listing-agent, a 404 here is arguably correct too.
+
+
+### ============================================================
+### PART D: /properties/my -- the agent's own listings
+### ============================================================
+
+### 8. Agent1 lists their own properties
+GET {{baseUrl}}/api/v1/properties/my
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, includes the property from request 1. Should NOT
+# include agent2's listings. Notice this is functionally similar to the
+# public search (same PropertySummaryResponse shape most likely) but
+# scoped to "mine" instead of filtered by search criteria -- worth
+# checking whether it ALSO returns properties in non-public statuses
+# (e.g. a DRAFT or SOLD listing an agent still wants to see in their own
+# dashboard, that a public visitor shouldn't see in general search).
+
+
+### ============================================================
+### PART E: media management
+### ============================================================
+# REST Client supports multipart/form-data uploads. The syntax below
+# references a local file path -- swap `./test-image.jpg` for a real
+# small image file sitting next to this .http file (any small .jpg/.png
+# works fine). The boundary string can be anything as long as it matches
+# between the Content-Type header and the section markers.
+
+### 9. Agent1 uploads a media file to their property
+# @name uploadMedia
+POST {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}/media
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: multipart/form-data; boundary=----BoundaryJuwai
+
+------BoundaryJuwai
+Content-Disposition: form-data; name="file"; filename="test-image.jpg"
+Content-Type: image/jpeg
+
+< ./test-image.jpg
+------BoundaryJuwai--
+
+###
+
+# EXPECTED: 201 Created, PropertyMediaResponse (id, mediaType, fileUrl,
+# displayOrder, isCover -- probably false for a freshly uploaded, non-cover
+# image). Your project notes flag file MIME validation as checking the
+# Content-Type header only (client-controllable, so spoofable) -- request
+# 12 below deliberately tests that gap.
+
+
+### 10. Agent1 sets that media as the cover photo
+PATCH {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}/media/{{uploadMedia.response.body.data.id}}/cover
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+
+###
+
+# EXPECTED: 200 OK, isCover now true for this media item. Worth checking
+# via a follow-up GET on the property detail whether any PREVIOUSLY
+# existing cover photo got its isCover flipped back to false -- there
+# should only ever be exactly one cover photo per property, so setting a
+# new one should implicitly un-set the old one (a "batch cover photos"
+# operation, per your project notes -- this is exactly what that refers to).
+
+
+### 11. Agent2 (not the owner) tries to upload media to agent1's property
+POST {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}/media
+Authorization: Bearer {{loginAgent2.response.body.data.token}}
+Content-Type: multipart/form-data; boundary=----BoundaryJuwai
+
+------BoundaryJuwai
+Content-Disposition: form-data; name="file"; filename="hijack.jpg"
+Content-Type: image/jpeg
+
+< ./test-image.jpg
+------BoundaryJuwai--
+
+###
+
+# EXPECTED: 404 -- consistent IDOR pattern applied to a sub-resource this
+# time, same concern as the inquiry follow-ups test: easy to protect the
+# parent resource and forget the same check on a nested one.
+
+
+### 12. [SECURITY] Try uploading a file that LIES about its type --
+### a .txt file renamed with a .jpg extension and a spoofed Content-Type
+POST {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}/media
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: multipart/form-data; boundary=----BoundaryJuwai
+
+------BoundaryJuwai
+Content-Disposition: form-data; name="file"; filename="fake-image.jpg"
+Content-Type: image/jpeg
+
+This is actually just plain text content, not a real JPEG at all.
+------BoundaryJuwai--
+
+###
+
+# This is the ⚠️ your project notes already flagged: "File MIME type
+# checks Content-Type header (client can lie -- Tika needed for prod)."
+# EXPECTED (given that known limitation): this probably SUCCEEDS (201),
+# because the header says image/jpeg and nothing inspects the actual
+# byte content. That's not a surprise -- it's a documented, accepted gap
+# at your current scale. Confirming it behaves as documented (rather
+# than, say, crashing with a 500 trying to process a corrupt "image") is
+# still worth doing. If you later want real content-sniffing validation,
+# Apache Tika inspects actual file bytes/magic numbers regardless of
+# what the client claims -- worth knowing the name for when you need it,
+# not urgent to add now.
+
+
+### 13. Agent1 deletes the media file
+DELETE {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}/media/{{uploadMedia.response.body.data.id}}
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+
+###
+
+# EXPECTED: 200 or 204.
+
+
+### ============================================================
+### PART F: owner (agent1) updates the property itself
+### ============================================================
+
+### 14. Agent1 updates their own property (PUT = full replace)
+# @name updateOwnProperty
+PUT {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "title": "Modern 2BR Apartment near Riverside -- PRICE REDUCED",
+  "description": "Bright, fully furnished apartment close to the riverside area. Ideal for expats.",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "price": 780.00,
+  "floorSize": 95.5,
+  "bedrooms": 2,
+  "bathrooms": 2,
+  "provinceId": 1,
+  "district": "Chamkarmon",
+  "owner": {
+    "ownerName": "Vanna Sok",
+    "phone": "017888999",
+    "email": "vanna.sok@example.com"
+  }
+}
+
+###
+
+# EXPECTED: 200 OK, price now 780.00.
+
+
+### ============================================================
+### PART G: IDOR on the property resource itself (update/delete)
+### ============================================================
+
+### 15. Agent2 tries to update agent1's property
+PUT {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}
+Authorization: Bearer {{loginAgent2.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "title": "Hijacked listing",
+  "description": "This should never save.",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "price": 1.00,
+  "floorSize": 95.5,
+  "bedrooms": 2,
+  "bathrooms": 2,
+  "provinceId": 1,
+  "district": "Chamkarmon",
+  "owner": { "ownerName": "Vanna Sok", "phone": "017888999", "email": "vanna.sok@example.com" }
+}
+
+###
+
+# EXPECTED: 404, not 403 -- see the reasoning in earlier files. Same
+# findByIdAndAgentId() pattern, applied to properties this time.
+
+
+### 16. Agent2 tries to DELETE agent1's property
+DELETE {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}
+Authorization: Bearer {{loginAgent2.response.body.data.token}}
+
+###
+
+# EXPECTED: 404.
+
+
+### 17. Confirm agent2's attempts did nothing
+GET {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK, title still says "...PRICE REDUCED", price still 780.00.
+
+
+### ============================================================
+### PART H: soft delete
+### ============================================================
+
+### 18. Agent1 (the real owner) deletes their own property
+DELETE {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+
+###
+
+# EXPECTED: 200 or 204.
+
+
+### 19. Confirm it's gone from public view (@SQLRestriction at work)
+GET {{baseUrl}}/api/v1/properties/{{createProperty.response.body.data.id}}
+Accept: application/json
+
+###
+
+# EXPECTED: 404. Row still physically exists with deleted_at set --
+# confirm later with: SELECT id, title, deleted_at FROM properties WHERE id = <id>;
+
+
+### ============================================================
+### PART I: validation
+### ============================================================
+
+### 20. Missing title, negative price
+POST {{baseUrl}}/api/v1/properties
+Authorization: Bearer {{loginAgent1.response.body.data.token}}
+Content-Type: application/json
+
+{
+  "description": "Missing a title and has a negative price on purpose.",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "price": -50.00,
+  "provinceId": 1
+}
+
+###
+
+# EXPECTED: 400, errors map with "title": "Title is required" and
+# "price": "Price must be greater than 0".
+
+
+### 21. No auth token at all
+POST {{baseUrl}}/api/v1/properties
+Content-Type: application/json
+
+{
+  "title": "Anonymous listing attempt",
+  "propertyType": "APARTMENT",
+  "listingType": "RENT",
+  "price": 500.00,
+  "provinceId": 1
+}
+
+###
+
+# EXPECTED: 401.

@@ -1,0 +1,31 @@
+### ============================================================
+### 00 - HEALTH CHECK
+### ============================================================
+# Purpose: confirm the app is up, security allows public GETs through,
+# the DB connection works, and DataInitializer seeded the 25 provinces.
+#
+# This project doesn't include Spring Boot Actuator, so we use the
+# public /provinces endpoint instead of /actuator/health — it exercises
+# more of the stack (DB + seed data) than a bare Actuator ping would.
+#
+# Before running: Ctrl+Shift+P -> "Rest Client: Switch Environment" -> dev
+# ============================================================
+
+### Get all provinces (public endpoint, no auth required)
+# @name getProvinces
+GET {{baseUrl}}/api/v1/provinces
+Accept: application/json
+
+###
+
+# EXPECTED RESPONSE:
+#   Status: 200 OK
+#   Body: { "success": true, "data": [ ...25 province objects... ] }
+#
+# If you get:
+#   - Connection refused        -> app isn't running, go back to Step 2
+#   - 404 Not Found             -> check the URL path matches your @RequestMapping
+#   - 200 but empty array       -> DataInitializer didn't run or DB was wiped;
+#                                   check its logs on startup, restart the app
+#   - 500 Internal Server Error -> check the app's terminal output for a stack trace,
+#                                   most likely a DB connection/credentials issue

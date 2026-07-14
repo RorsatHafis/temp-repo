@@ -1,0 +1,247 @@
+### ============================================================
+### 01 - AUTH (register + login)
+### ============================================================
+# Every other .http file re-runs a login at the top of the file,
+# because REST Client's @name responses don't persist across files
+# (each file is its own isolated variable scope).
+#
+# Before running: Ctrl+Shift+P -> "Rest Client: Switch Environment" -> dev
+# ============================================================
+
+### ============================================================
+### ONE-TIME SETUP: create the seed accounts settings.json expects
+### ============================================================
+# Run this section ONCE against a fresh database (skip it after that --
+# re-running will just get you 400 "email already exists" responses,
+# which is expected and fine).
+#
+# The values below (agentEmail, agentPassword, etc.) come from YOUR
+# LOCAL .vscode/settings.json -- they are never sent anywhere but your
+# own localhost:8080, and I never see the actual values. Fill in real
+# passwords locally; nothing here needs to know what they are.
+# ============================================================
+
+### 1a. Register agent1 (the primary seeded test agent)
+# @name registerAgent1
+POST {{baseUrl}}/api/v1/auth/register
+Content-Type: application/json
+
+{
+  "email": "{{agentEmail}}",
+  "password": "{{agentPassword}}",
+  "fullName": "Sokha Chan",
+  "phone": "012345678"
+}
+
+###
+
+### 1b. Register agent2 (a SECOND agent -- needed later to test IDOR
+### protection: agent1 must never be able to read/edit agent2's data)
+# @name registerAgent2
+POST {{baseUrl}}/api/v1/auth/register
+Content-Type: application/json
+
+{
+  "email": "{{agentEmail2}}",
+  "password": "{{agentPassword2}}",
+  "fullName": "Dara Pich",
+  "phone": "012999888"
+}
+
+###
+
+### 1c. Register the admin account -- via the SAME endpoint, as a normal
+### agent. We promote it to ADMIN with SQL next, rather than hand-crafting
+### a bcrypt hash ourselves. Letting AppConfig's BCryptPasswordEncoder do
+### the hashing (the way it does for every real user) is less error-prone
+### than generating a hash by hand and pasting it into an INSERT.
+# @name registerAdminSeed
+POST {{baseUrl}}/api/v1/auth/register
+Content-Type: application/json
+
+{
+  "email": "{{adminEmail}}",
+  "password": "{{adminPassword}}",
+  "fullName": "Platform Admin",
+  "phone": "012000000"
+}
+
+###
+
+# NOW run this in psql / pgAdmin's Query Tool to promote the account
+# you just registered from AGENT to ADMIN:
+#
+#   UPDATE users SET role = 'ADMIN' WHERE email = 'admin@juwai.com';
+#
+# This leaves one unused row in the `agents` table (since registration
+# always creates a User + Agent pair) -- harmless test debris, safe to
+# ignore. Same applies to the branch manager account below. If it
+# bothers you, clean up both with:
+#
+#   DELETE FROM agents WHERE user_id IN (
+#     SELECT id FROM users WHERE email IN ('admin@juwai.com', 'branch.manager@juwai.com')
+#   );
+
+### 1d. Register the branch manager account -- same bootstrap pattern as
+### admin: register as a normal agent through the real endpoint, then
+### promote via SQL. Needed to test the two endpoints in SecurityConfig
+### that use hasAnyRole("ADMIN", "BRANCH_MANAGER") -- we want to prove
+### BOTH roles satisfy that check, not just ADMIN.
+# @name registerBranchManagerSeed
+POST {{baseUrl}}/api/v1/auth/register
+Content-Type: application/json
+
+{
+  "email": "{{branchManagerEmail}}",
+  "password": "{{branchManagerPassword}}",
+  "fullName": "Branch Manager",
+  "phone": "012111222"
+}
+
+###
+
+# NOW run this in psql / pgAdmin's Query Tool to promote the account
+# you just registered from AGENT to BRANCH_MANAGER:
+#
+#   UPDATE users SET role = 'BRANCH_MANAGER' WHERE email = 'branch.manager@juwai.com';
+#
+# NOTE: this assumes your Role enum's constant is literally named
+# BRANCH_MANAGER (inferred from the hasAnyRole("ADMIN", "BRANCH_MANAGER")
+# string in SecurityConfig -- Spring prefixes it with ROLE_ internally).
+# If this UPDATE errors with something like "invalid input value for enum",
+# paste me Role.java and we'll match the exact spelling.
+#
+# ============================================================
+### END ONE-TIME SETUP -- everything below this line is safe to re-run
+### ============================================================
+
+
+### 2. Register a throwaway agent (safe to re-run with a fresh email
+### each time -- this is just exercising the register endpoint itself,
+### not creating an account anything else depends on)
+# @name registerAgent
+POST {{baseUrl}}/api/v1/auth/register
+Content-Type: application/json
+
+{
+  "email": "newagent@test.com",
+  "password": "password123",
+  "fullName": "Sokha Chan",
+  "phone": "012345678"
+}
+
+###
+
+# EXPECTED: 201 Created (or 200, depending on how AuthController is written)
+# Body should NOT contain the raw password anywhere in the response.
+#
+# Run this only ONCE per email — the second time, expect a 400 Bad Request
+# since the email is now taken (this itself is worth testing deliberately,
+# see 06-security-tests.http later for duplicate-email handling).
+
+
+### 3. Login as an existing seeded agent (from .vscode/settings.json)
+# @name loginAgent
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{agentEmail}}",
+  "password": "{{agentPassword}}"
+}
+
+###
+
+# EXPECTED RESPONSE:
+#   Status: 200 OK
+#   Body: { "success": true, "data": { "token": "eyJhbGc...", "role": "AGENT", "agentId": 1 } }
+#
+# This is the important one -- click "Send Request", then look at the response
+# panel. You should see a `data.token` field containing a long JWT string.
+
+
+### 4. Use the token from step 3 to call a protected endpoint (sanity check)
+# @name getMyProfile
+GET {{baseUrl}}/api/v1/agents/me
+Authorization: Bearer {{loginAgent.response.body.data.token}}
+Accept: application/json
+
+###
+
+# EXPECTED: 200 OK with your agent profile (email, fullName, status, etc.)
+#
+# THIS is the payoff of naming requests with @name. That
+# {{loginAgent.response.body.data.token}} line reaches INTO the response
+# body of the request named "loginAgent" above, pulls out data.token,
+# and drops it straight into this request's Authorization header.
+#
+# Without this, you'd have to: run login, copy the token from the response
+# panel by hand, paste it into every subsequent request, and repeat that
+# every single time the token expires or you restart the server. With
+# chaining, you just re-click "Send Request" on loginAgent, then re-click
+# it on whatever request needs the token -- REST Client always uses the
+# MOST RECENT response for that named request.
+
+
+### 5. Login as admin (requires the ONE-TIME SETUP section above)
+# @name loginAdmin
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{adminEmail}}",
+  "password": "{{adminPassword}}"
+}
+
+###
+
+# EXPECTED: 200 OK with data.role == "ADMIN"
+#
+# If this 401s: you likely haven't run the ONE-TIME SETUP section above
+# yet (register the account, then run the UPDATE ... SET role = 'ADMIN'
+# statement in psql), or the email/password here doesn't match what you
+# actually registered with. Double-check settings.json against what
+# you typed into the registerAdminSeed request body.
+
+
+### 6. Login as branch manager (requires the ONE-TIME SETUP section above)
+# @name loginBranchManager
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{branchManagerEmail}}",
+  "password": "{{branchManagerPassword}}"
+}
+
+###
+
+# EXPECTED: 200 OK with data.role == "BRANCH_MANAGER"
+#
+# Save this token somewhere handy (or just re-run this request when needed) --
+# we'll use it in 02-agents.http and the reports file to prove that
+# hasAnyRole("ADMIN", "BRANCH_MANAGER") accepts BOTH roles, not just admin.
+# We'll also use agent1's/agent2's tokens against those SAME endpoints
+# expecting a 403 Forbidden -- a role check is only proven correct once
+# you've confirmed it both admits the right roles AND rejects the wrong ones.
+
+
+### 7. Bad login (wrong password) -- confirms failures are handled cleanly
+# @name badLogin
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{agentEmail}}",
+  "password": "definitely-wrong-password"
+}
+
+###
+
+# EXPECTED: 401 Unauthorized (NOT 500!)
+# Body should be your GlobalExceptionHandler's standard error shape --
+# e.g. { "success": false, "message": "Invalid credentials" } -- and
+# critically should NOT leak whether it was the EMAIL or the PASSWORD
+# that was wrong. "Invalid credentials" (generic) is correct; something
+# like "password incorrect for this email" is a security bug, because it
+# lets an attacker enumerate which emails are registered on your platform.
